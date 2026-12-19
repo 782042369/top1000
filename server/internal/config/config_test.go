@@ -98,6 +98,51 @@ func TestLoad(t *testing.T) {
 				return nil
 			},
 		},
+		{
+			name: "REDIS_DB负数回退默认值且忽略地址空白与布尔大小写",
+			setup: func() func() {
+				os.Setenv("REDIS_ADDR", "  localhost:6379  ")
+				os.Setenv("REDIS_PASSWORD", "  secret  ")
+				os.Setenv("REDIS_DB", "-3")
+				os.Setenv("INSECURE_SKIP_VERIFY", " TRUE ")
+				return func() {
+					os.Unsetenv("REDIS_ADDR")
+					os.Unsetenv("REDIS_PASSWORD")
+					os.Unsetenv("REDIS_DB")
+					os.Unsetenv("INSECURE_SKIP_VERIFY")
+				}
+			},
+			wantErr: false,
+			check: func(cfg *Config) error {
+				if cfg.RedisAddr != "localhost:6379" {
+					t.Errorf("RedisAddr = %q, want %q", cfg.RedisAddr, "localhost:6379")
+				}
+				if cfg.RedisPassword != "  secret  " {
+					t.Errorf("RedisPassword = %q, want exact %q", cfg.RedisPassword, "  secret  ")
+				}
+				if cfg.RedisDB != DefaultRedisDB {
+					t.Errorf("RedisDB = %v, want %v", cfg.RedisDB, DefaultRedisDB)
+				}
+				if !cfg.InsecureSkipVerify {
+					t.Errorf("InsecureSkipVerify = false, want true")
+				}
+				return nil
+			},
+		},
+		{
+			name: "INSECURE_SKIP_VERIFY 支持 false/invalid",
+			setup: func() func() {
+				os.Setenv("INSECURE_SKIP_VERIFY", "false")
+				return func() { os.Unsetenv("INSECURE_SKIP_VERIFY") }
+			},
+			wantErr: false,
+			check: func(cfg *Config) error {
+				if cfg.InsecureSkipVerify {
+					t.Errorf("InsecureSkipVerify = true, want false")
+				}
+				return nil
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -209,6 +254,36 @@ func TestGet(t *testing.T) {
 		cfg2 := Get()
 		if cfg1 != cfg2 {
 			t.Error("Get() 未遵循单例模式，返回了不同实例")
+		}
+	})
+
+	t.Run("ValidationError空值与nil安全", func(t *testing.T) {
+		var nilErr *ValidationError
+		if got := nilErr.Error(); got != "" {
+			t.Errorf("nil ValidationError.Error() = %q, want empty", got)
+		}
+		emptyErr := &ValidationError{}
+		if got := emptyErr.Error(); got != "" {
+			t.Errorf("empty ValidationError.Error() = %q, want empty", got)
+		}
+	})
+
+	t.Run("并发调用Get无竞态", func(t *testing.T) {
+		resetConfig()
+		var wg sync.WaitGroup
+		results := make([]*Config, 16)
+		for i := range results {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				results[idx] = Get()
+			}(i)
+		}
+		wg.Wait()
+		for i := 1; i < len(results); i++ {
+			if results[i] != results[0] {
+				t.Fatalf("results[%d] != results[0]", i)
+			}
 		}
 	})
 }

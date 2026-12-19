@@ -1,7 +1,6 @@
 package config
 
 import (
-	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -10,11 +9,10 @@ import (
 	"time"
 )
 
-// Go 1.26: 泛型环境变量解析器类型
+// envParser 泛型环境变量解析器类型
 type envParser[T any] func(string) (T, bool)
 
-// Go 1.26: 通用泛型环境变量解析函数
-// 这个SB函数避免了重复代码，DRY原则落地
+// getEnvGeneric 通用泛型环境变量解析函数
 func getEnvGeneric[T any](key string, defaultValue T, parser envParser[T]) T {
 	value := os.Getenv(key)
 	if value == "" {
@@ -50,31 +48,42 @@ type Config struct {
 }
 
 var (
-	appConfig atomic.Value // 存储 *Config
+	appConfig atomic.Pointer[Config]
 	initOnce  sync.Once
 )
 
 // Load 加载配置（单例模式，并发安全）
-// Go 1.26: 使用泛型环境变量解析，DRY原则贯彻到底
 func Load() *Config {
+	if cfg := appConfig.Load(); cfg != nil {
+		return cfg
+	}
+
 	initOnce.Do(func() {
+		if appConfig.Load() != nil {
+			return
+		}
 		cfg := &Config{
-			RedisAddr:     os.Getenv("REDIS_ADDR"),
+			RedisAddr:     strings.TrimSpace(os.Getenv("REDIS_ADDR")),
 			RedisPassword: os.Getenv("REDIS_PASSWORD"),
-			// Go 1.26 泛型优化：使用统一的 getEnvGeneric
 			RedisDB: getEnvGeneric("REDIS_DB", DefaultRedisDB, func(s string) (int, bool) {
-				i, err := strconv.Atoi(s)
-				return i, err == nil
+				i, err := strconv.Atoi(strings.TrimSpace(s))
+				return i, err == nil && i >= 0
 			}),
 			IYYUSign: os.Getenv("IYUU_SIGN"),
 			InsecureSkipVerify: getEnvGeneric("INSECURE_SKIP_VERIFY", false, func(s string) (bool, bool) {
-				// 支持 true/false, 1/0, yes/no
-				return s == "true" || s == "1" || s == "yes", true
+				switch strings.ToLower(strings.TrimSpace(s)) {
+				case "true", "1", "yes":
+					return true, true
+				case "false", "0", "no":
+					return false, true
+				default:
+					return false, false
+				}
 			}),
 		}
 		appConfig.Store(cfg)
 	})
-	return appConfig.Load().(*Config)
+	return appConfig.Load()
 }
 
 // ValidationError 配置验证错误（收集所有错误）
@@ -84,7 +93,10 @@ type ValidationError struct {
 
 // Error 实现 error 接口
 func (e *ValidationError) Error() string {
-	return fmt.Sprintf("配置验证失败: %s", strings.Join(e.errors, "、"))
+	if e == nil || len(e.errors) == 0 {
+		return ""
+	}
+	return "配置验证失败: " + strings.Join(e.errors, "、")
 }
 
 // Validate 验证配置的有效性（返回所有错误）
