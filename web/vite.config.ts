@@ -10,6 +10,10 @@ export default defineConfig({
     createHtmlPlugin({ minify: true }),
   ],
   build: {
+    target: 'es2022',
+    sourcemap: false,
+    cssMinify: true,
+    modulePreload: { polyfill: false },
     rollupOptions: {
       output: {
         chunkFileNames: 'js/[name]-[hash].js',
