@@ -4,23 +4,21 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"top1000/internal/config"
 	"top1000/internal/crawler"
+	"top1000/internal/httpclient"
 	"top1000/internal/model"
 	"top1000/internal/storage"
 )
@@ -79,6 +77,11 @@ type SitesFetcher interface {
 	FetchSitesData(ctx context.Context, sign string) (json.RawMessage, error)
 }
 
+// rawDataLoader 可选接口（如 *storage.RedisStore），允许直接读取原始 JSON 字节避免反序列化再序列化。
+type rawDataLoader interface {
+	LoadDataRaw(ctx context.Context) (json.RawMessage, error)
+}
+
 // NewHandler 创建 Handler 实例（依赖注入）
 func NewHandler(store storage.DataStore, sitesStore storage.SitesStore, lock storage.UpdateLock) *Handler {
 	return newHandler(store, sitesStore, lock, crawler.NewFetcher(), &defaultSitesFetcher{getConfig: config.Get}, config.Get)
@@ -128,54 +131,16 @@ func newHandler(
 }
 
 type defaultSitesFetcher struct {
-	getConfig      func() *config.Config
-	mu             sync.Mutex
-	secureClient   *http.Client
-	insecureClient *http.Client
+	getConfig func() *config.Config
 }
 
-func (f *defaultSitesFetcher) httpClient(insecureSkipVerify bool) *http.Client {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if insecureSkipVerify {
-		if f.insecureClient == nil {
-			f.insecureClient = newPooledSitesClient(true)
-		}
-		return f.insecureClient
-	}
-	if f.secureClient == nil {
-		f.secureClient = newPooledSitesClient(false)
-	}
-	return f.secureClient
-}
-
-func newPooledSitesClient(insecureSkipVerify bool) *http.Client {
-	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   defaultSitesHTTPTimeout,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          10,
-		MaxIdleConnsPerHost:   4,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   defaultSitesHTTPTimeout,
-		ResponseHeaderTimeout: defaultSitesHTTPTimeout,
-	}
-	if insecureSkipVerify {
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
-	}
-	return &http.Client{
-		Timeout:   defaultSitesHTTPTimeout,
-		Transport: transport,
-	}
+func (f *defaultSitesFetcher) httpClient(ctx context.Context, insecureSkipVerify bool) *http.Client {
+	return httpclient.NewPooled(ctx, defaultSitesHTTPTimeout, insecureSkipVerify)
 }
 
 func (f *defaultSitesFetcher) FetchSitesData(ctx context.Context, sign string) (json.RawMessage, error) {
 	apiURL := buildSitesAPIURL(sign)
-	client := f.httpClient(f.getConfig().InsecureSkipVerify)
+	client := f.httpClient(ctx, f.getConfig().InsecureSkipVerify)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
@@ -264,6 +229,11 @@ func (h *Handler) loadOrRefreshTop1000(ctx context.Context) (*cachedResponse, er
 		return prev, nil
 	}
 
+	// 支持 rawDataLoader（如 RedisStore）时，仅一次读取即可同时判定存在性、过期与复用原始 JSON 字节。
+	if loader, ok := h.store.(rawDataLoader); ok {
+		return h.loadOrRefreshTop1000Raw(ctx, loader, prev, now)
+	}
+
 	if h.shouldUpdateData(ctx) {
 		snap, err := h.refreshDataWithSnapshot(ctx)
 		if err == nil && snap != nil {
@@ -276,6 +246,81 @@ func (h *Handler) loadOrRefreshTop1000(ctx context.Context) (*cachedResponse, er
 	}
 
 	return h.fallbackTop1000Snapshot(ctx, prev, false)
+}
+
+func (h *Handler) loadOrRefreshTop1000Raw(
+	ctx context.Context,
+	loader rawDataLoader,
+	prev *cachedResponse,
+	now time.Time,
+) (*cachedResponse, error) {
+	raw, rawErr := loader.LoadDataRaw(ctx)
+	var dataTime string
+	var metaErr error
+	if rawErr == nil {
+		dataTime, metaErr = extractTop1000Time(raw)
+	}
+
+	if rawErr == nil && metaErr == nil && !h.isTop1000Expired(dataTime, now) {
+		return h.cacheTop1000Raw(raw, dataTime, prev, false), nil
+	}
+
+	snap, err := h.refreshDataWithSnapshot(ctx)
+	if err == nil && snap != nil {
+		return snap, nil
+	}
+	if err != nil {
+		log.Printf("[%s] 刷新数据失败: %v", dataUpdateLogPrefix, err)
+	}
+
+	if rawErr == nil && metaErr == nil {
+		return h.cacheTop1000Raw(raw, dataTime, prev, true), nil
+	}
+	if prev != nil {
+		log.Printf("[%s] 读取存储失败，降级返回内存缓存: rawErr=%v metaErr=%v", dataUpdateLogPrefix, rawErr, metaErr)
+		fallback := prev.withWindow(now, now.Add(staleFallbackTTL))
+		h.top1000Cache.Store(fallback)
+		return fallback, nil
+	}
+	if metaErr != nil {
+		return nil, metaErr
+	}
+	return nil, rawErr
+}
+
+func extractTop1000Time(raw json.RawMessage) (string, error) {
+	var meta struct {
+		Time string `json:"time"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return "", fmt.Errorf("解析数据时间字段失败: %w", err)
+	}
+	return meta.Time, nil
+}
+
+func (h *Handler) isTop1000Expired(dataTime string, now time.Time) bool {
+	if h.now == nil {
+		return storage.IsDataTimeExpired(dataTime)
+	}
+	parsed, err := time.ParseInLocation(dataTimeLayout, dataTime, shanghaiLocation)
+	if err != nil {
+		return true
+	}
+	return now.Sub(parsed) > config.DefaultDataExpire
+}
+
+func (h *Handler) cacheTop1000Raw(raw []byte, dataTime string, prev *cachedResponse, isStaleFallback bool) *cachedResponse {
+	now := h.currentTime()
+	validUntil := computeTop1000ValidUntil(dataTime, now, isStaleFallback)
+
+	var snap *cachedResponse
+	if prev != nil && prev.dataTime == dataTime && bytes.Equal(prev.payload, raw) {
+		snap = prev.withWindow(now, validUntil)
+	} else {
+		snap = buildCachedResponse(raw, dataTime, [sha256.Size]byte{}, now, validUntil)
+	}
+	h.top1000Cache.Store(snap)
+	return snap
 }
 
 func (h *Handler) fallbackTop1000Snapshot(ctx context.Context, prev *cachedResponse, isStaleFallback bool) (*cachedResponse, error) {
@@ -304,17 +349,7 @@ func (h *Handler) cacheTop1000Data(data *model.ProcessedData, prev *cachedRespon
 		return nil, fmt.Errorf("序列化数据失败: %w", err)
 	}
 
-	now := h.currentTime()
-	validUntil := computeTop1000ValidUntil(data.Time, now, isStaleFallback)
-
-	var snap *cachedResponse
-	if prev != nil && prev.dataTime == data.Time && bytes.Equal(prev.payload, raw) {
-		snap = prev.withWindow(now, validUntil)
-	} else {
-		snap = buildCachedResponse(raw, data.Time, [sha256.Size]byte{}, now, validUntil)
-	}
-	h.top1000Cache.Store(snap)
-	return snap, nil
+	return h.cacheTop1000Raw(raw, data.Time, prev, isStaleFallback), nil
 }
 
 func computeTop1000ValidUntil(dataTime string, now time.Time, isStaleFallback bool) time.Time {
