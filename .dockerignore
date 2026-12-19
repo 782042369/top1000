@@ -1,63 +1,75 @@
 # Git
 .git
 .gitignore
-.github
+.gitattributes
 
-# IDE
-.vscode
-.idea
-*.swp
-*.swo
-*~
+# IDE & Editor
+**/.vscode
+**/.idea
+**/*.swp
+**/*.swo
+**/*~
 
 # OS
-.DS_Store
-Thumbs.db
+**/.DS_Store
+**/Thumbs.db
+
+# AI / Tooling / Local artifacts
+**/.claude
+**/.omc
+**/.omx
+**/.reports
+skills-lock.json
 
 # Documentation
-README.md
-*.md
+docs/
+**/*.md
 
-# Logs
-*.log
-
-# Test files
-*_test.go
-test/
-coverage/
-*.test
-
-# Dependencies (CRITICAL - 大幅减少构建上下文)
-node_modules/
-web/node_modules/
-
-# Build artifacts (避免重复复制)
-dist/
-web/dist/
-server/tmp/
-*.exe
-*.dll
-*.so
-*.dylib
-
-# Environment & secrets
-.env
-.env.*
-*.pem
-*.key
-!*.pub
-
-# Package manager cache
-.npm/
-.yarn/
-.pnpm-store/
-go.sum
-
-# CI/CD
-.github/
+# CI/CD & Docker meta (not needed in build context)
+.github
 .gitlab-ci.yml
 .travis.yml
+Dockerfile*
+docker-compose*.yml
+docker-compose*.yaml
+.dockerignore
 
-# Reports
-.reports/
+# Logs & Coverage & Tests
+**/*.log
+**/*_test.go
+/test/
+**/coverage/
 coverage.xml
+**/*.test
+**/*.out
+
+# Dependencies (大幅减少构建上下文)
+**/node_modules/
+**/.npm/
+**/.yarn/
+**/.pnpm-store/
+**/.eslintcache
+
+# Build artifacts & temp files
+dist/
+web/dist/
+web-dist/
+tmp/
+server/tmp/
+/main
+server/main
+server/.air.toml
+**/*.tsbuildinfo
+**/*.exe
+**/*.dll
+**/*.so
+**/*.dylib
+**/*.bak
+**/*.orig
+
+# Environment & secrets (严禁打包进镜像，含子目录)
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+!**/*.pub
