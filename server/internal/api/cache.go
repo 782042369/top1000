@@ -186,9 +186,10 @@ func parseQuality(params string) (float64, bool) {
 }
 
 type flightCall[T any] struct {
-	done chan struct{}
-	val  T
-	err  error
+	done    chan struct{}
+	waiters int
+	val     T
+	err     error
 }
 
 // singleflightGroup 合并同 key 并发回源，并允许调用方独立取消等待而不中断 leader。
@@ -209,6 +210,7 @@ func (g *singleflightGroup[T]) Do(
 		g.calls = make(map[string]*flightCall[T])
 	}
 	if call, exists := g.calls[key]; exists {
+		call.waiters++
 		g.mu.Unlock()
 		select {
 		case <-call.done:
@@ -219,7 +221,7 @@ func (g *singleflightGroup[T]) Do(
 		}
 	}
 
-	call := &flightCall[T]{done: make(chan struct{})}
+	call := &flightCall[T]{done: make(chan struct{}), waiters: 1}
 	g.calls[key] = call
 	g.mu.Unlock()
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ const (
 	sitesUpdateLogPrefix = "Sites"
 
 	defaultAPITimeout       = 15 * time.Second
+	defaultRefreshTimeout   = 22 * time.Second // 对齐 crawler 2 次尝试 + 退避的预加载预算
 	defaultSitesHTTPTimeout = 5 * time.Second
 	maxSitesResponseBytes   = 16 << 20 // 16 MiB，避免异常上游响应打满内存
 
@@ -230,7 +232,7 @@ func (h *Handler) RegisterRoutes(app *fiber.App) {
 
 // WarmupTop1000 预热 Top1000 内存缓存与 Redis 数据（与并发 HTTP 请求共享 singleflight）。
 func (h *Handler) WarmupTop1000(ctx context.Context) error {
-	_, err := h.flights.Do(ctx, h.bgContext(), defaultAPITimeout, flightKeyTop1000, h.loadOrRefreshTop1000)
+	_, err := h.flights.Do(ctx, h.bgContext(), defaultRefreshTimeout, flightKeyTop1000, h.loadOrRefreshTop1000)
 	return err
 }
 
@@ -244,7 +246,7 @@ func (h *Handler) GetTop1000Data(c *fiber.Ctx) error {
 	waitCtx, cancel := context.WithTimeout(requestUserContext(c), defaultAPITimeout)
 	defer cancel()
 
-	snap, err := h.flights.Do(waitCtx, h.bgContext(), defaultAPITimeout, flightKeyTop1000, h.loadOrRefreshTop1000)
+	snap, err := h.flights.Do(waitCtx, h.bgContext(), defaultRefreshTimeout, flightKeyTop1000, h.loadOrRefreshTop1000)
 	if err != nil {
 		log.Printf("[%s] 加载数据失败: %v", dataUpdateLogPrefix, err)
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
@@ -403,7 +405,8 @@ func (h *Handler) GetSitesData(c *fiber.Ctx) error {
 	waitCtx, cancel := context.WithTimeout(requestUserContext(c), defaultAPITimeout)
 	defer cancel()
 
-	snap, err := h.flights.Do(waitCtx, h.bgContext(), defaultAPITimeout, flightKeySites, func(ctx context.Context) (*cachedResponse, error) {
+	flightKey := flightKeySites + ":" + hex.EncodeToString(signDigest[:8])
+	snap, err := h.flights.Do(waitCtx, h.bgContext(), defaultAPITimeout, flightKey, func(ctx context.Context) (*cachedResponse, error) {
 		return h.loadOrRefreshSites(ctx, sign, signDigest)
 	})
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -425,6 +426,25 @@ func TestSingleflightCallerCancelAndPanicRecovery(t *testing.T) {
 		resCh2 <- val
 		errCh2 <- err
 	}()
+
+	// 确定性等待第二个调用方进入 g.Do 并挂载到同一 flightCall，消除测试竞态。
+	deadline := time.Now().Add(time.Second)
+	for {
+		g.mu.Lock()
+		call := g.calls["k"]
+		waiters := 0
+		if call != nil {
+			waiters = call.waiters
+		}
+		g.mu.Unlock()
+		if waiters == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("等待第二个调用方加入 singleflight 超时")
+		}
+		runtime.Gosched()
+	}
 
 	// 取消首个调用方后，leader 仍应继续完成并将结果交给第二个调用方。
 	cancel()

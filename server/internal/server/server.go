@@ -31,7 +31,7 @@ const (
 	defaultReadTimeout     = 10 * time.Second
 	defaultWriteTimeout    = 10 * time.Second
 	defaultIdleTimeout     = 60 * time.Second
-	defaultPreloadTimeout  = 10 * time.Second
+	defaultPreloadTimeout  = 22 * time.Second // 对齐 crawler 2 次尝试 + 退避的预加载预算
 	defaultStaticCacheTime = 10 * time.Second
 	defaultShutdownTimeout = 30 * time.Second
 
