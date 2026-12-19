@@ -1,5 +1,6 @@
 # Docker 镜像构建与发布
-# 多架构构建：linux/amd64, linux/arm64
+# 多架构构建：linux/amd64, linux/arm64（BuildKit 原生交叉编译）
+# 质量门禁：Go vet/test -race + 前端 TypeScript 校验与构建
 # 缓存优化：GitHub Actions Cache + BuildKit
 
 name: Docker Build & Push
@@ -14,11 +15,31 @@ on:
       - 'LICENSE'
       - '.gitignore'
       - '.claude/**'
+      - '.omc/**'
+      - '.omx/**'
+      - 'docs/**'
+  pull_request:
+    branches: [ main ]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+      - '.gitignore'
+      - '.claude/**'
+      - '.omc/**'
+      - '.omx/**'
       - 'docs/**'
   workflow_dispatch:
   schedule:
     # 每周日凌晨 2 点构建并清理缓存
     - cron: '0 2 * * 0'
+
+# 最小权限原则：默认无权限，按 Job 按需授权
+permissions: {}
+
+# 并发控制：分支/PR 自动取消旧运行，发布标签不中断
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   REGISTRY: docker.io
@@ -27,20 +48,63 @@ env:
 
 jobs:
   # ============================================
-  # Job 1: Docker 构建（多架构）
+  # Job 1: 后端与前端校验
+  # ============================================
+  verify:
+    name: 测试与构建校验
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设置 Go 环境
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: 运行 Go 静态检查与竞态测试
+        working-directory: server
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: 设置 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: 设置 Node.js 环境
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: 安装前端依赖并校验构建
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec tsc --noEmit
+          pnpm build
+
+  # ============================================
+  # Job 2: Docker 构建与推送（多架构，仅非 PR 触发）
   # ============================================
   build:
     name: Docker 构建（多架构）
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: verify
+    if: github.event_name != 'pull_request'
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     permissions:
       contents: read
-      packages: write
-      actions: write
-    concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}
-      cancel-in-progress: true
 
     steps:
       - name: 检出代码
@@ -50,7 +114,6 @@ jobs:
         uses: docker/setup-buildx-action@v3
         with:
           driver-opts: |
-            image=moby/buildkit:latest
             network=host
 
       - name: 登录 Docker Hub
@@ -71,11 +134,10 @@ jobs:
             type=sha,prefix={{branch}}-,format=short
           labels: |
             org.opencontainers.image.title=Top1000 PT资源追踪系统
-            org.opencontainers.image.description=PT站点资源追踪系统，极简架构，Docker镜像仅4.5-5MB
+            org.opencontainers.image.description=PT站点资源追踪系统，Go + Vite 多阶段 Scratch 极简镜像
             org.opencontainers.image.vendor=782042369
-            org.opencontainers.image.source=${{ github.repositoryUrl }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.created=${{ github.event.head_commit.timestamp }}
             org.opencontainers.image.licenses=MIT
 
       - name: 构建并推送镜像（多架构）
@@ -94,18 +156,21 @@ jobs:
           sbom: false
 
       - name: 显示镜像信息
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          echo "镜像摘要: ${{ steps.build.outputs.digest }}"
+          echo "镜像摘要: ${IMAGE_DIGEST}"
           echo "构建时间: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
           echo "镜像已推送至 Docker Hub"
           echo "标签格式: ${IMAGE_NAME}:[TAG]"
 
   # ============================================
-  # Job 2: 清理旧缓存
+  # Job 3: 清理旧缓存
   # ============================================
   cleanup-cache:
     name: 清理旧缓存
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     needs: build
     permissions:
@@ -114,9 +179,15 @@ jobs:
     steps:
       - name: 清理 GitHub Actions Cache
         uses: actions/github-script@v7
+        env:
+          MAX_CACHE_COUNT: ${{ env.MAX_CACHE_COUNT }}
         with:
           script: |
-            const maxCacheCount = ${{ env.MAX_CACHE_COUNT }};
+            const maxCacheCount = Number.parseInt(process.env.MAX_CACHE_COUNT ?? '5', 10);
+            if (!Number.isInteger(maxCacheCount) || maxCacheCount < 0) {
+              throw new Error(`无效的 MAX_CACHE_COUNT: ${process.env.MAX_CACHE_COUNT}`);
+            }
+
             console.log(`开始清理缓存...`);
             console.log(`最大保留数量：${maxCacheCount} 个`);
 
@@ -128,7 +199,7 @@ jobs:
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 per_page: 100,
-                page: page,
+                page,
               });
 
               if (!caches.data.actions_caches || caches.data.actions_caches.length === 0) {
@@ -147,23 +218,32 @@ jobs:
             console.log(`总缓存数量：${allCaches.length}`);
             allCaches.sort((a, b) => new Date(b.last_accessed_at) - new Date(a.last_accessed_at));
 
-            const deletedCount = Math.max(0, allCaches.length - maxCacheCount);
+            const toDelete = allCaches.slice(maxCacheCount);
+            let deletedSize = 0;
+            let deletedCount = 0;
 
-            if (deletedCount > 0) {
-              console.log(`将删除 ${deletedCount} 个旧缓存...`);
+            if (toDelete.length > 0) {
+              console.log(`将删除 ${toDelete.length} 个旧缓存...`);
 
-              for (let i = maxCacheCount; i < allCaches.length; i++) {
-                const cache = allCaches[i];
+              for (const cache of toDelete) {
                 console.log(`删除缓存: ${cache.key}`);
-                await github.rest.actions.deleteActionsCacheById({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  cache_id: cache.id,
-                });
+                try {
+                  await github.rest.actions.deleteActionsCacheById({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    cache_id: cache.id,
+                  });
+                  deletedCount++;
+                  deletedSize += cache.size_in_bytes || 0;
+                } catch (err) {
+                  if (err?.status === 404) {
+                    console.log(`缓存已不存在，跳过: ${cache.key}`);
+                  } else {
+                    throw err;
+                  }
+                }
               }
 
-              const deletedCaches = allCaches.slice(maxCacheCount);
-              const deletedSize = deletedCaches.reduce((sum, cache) => sum + (cache.size_in_bytes || 0), 0);
               console.log(`释放空间: ${(deletedSize / 1024 / 1024).toFixed(2)} MB`);
             } else {
               console.log(`缓存数量在限制范围内，无需清理`);
@@ -171,4 +251,4 @@ jobs:
 
             console.log(`\n清理完成！`);
             console.log(`删除数量: ${deletedCount} 个`);
-            console.log(`保留数量: ${Math.min(allCaches.length, maxCacheCount)} 个`);
+            console.log(`保留数量: ${Math.max(0, allCaches.length - deletedCount)} 个`);
