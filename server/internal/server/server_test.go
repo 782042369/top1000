@@ -2,7 +2,13 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -261,4 +267,159 @@ func TestPrintStartupInfo(t *testing.T) {
 		}
 	}()
 	srv.printStartupInfo()
+}
+
+func TestHealthzEndpoint(t *testing.T) {
+	srv := New()
+	app := srv.createApp()
+
+	req := httptest.NewRequest("GET", healthzPath, nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := app.Test(req)
+	if err != nil {
+		t.Fatalf("Test() 失败: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != fiber.StatusOK {
+		t.Fatalf("状态码 = %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != noStore {
+		t.Fatalf("Cache-Control = %q, want %q", got, noStore)
+	}
+	if got := resp.Header.Get("Content-Encoding"); got != "" {
+		t.Fatalf("/healthz 不应压缩响应: %q", got)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("读取响应体失败: %v", err)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("解析 JSON 失败: %v", err)
+	}
+	if payload["status"] != "ok" {
+		t.Fatalf("status = %q, want ok", payload["status"])
+	}
+}
+
+func TestCustomErrorHandlerHidesInternalError(t *testing.T) {
+	app := fiber.New(fiber.Config{ErrorHandler: customErrorHandler})
+	app.Get("/boom", func(c *fiber.Ctx) error {
+		return errors.New("secret redis password or internal path")
+	})
+
+	resp, err := app.Test(httptest.NewRequest("GET", "/boom", nil))
+	if err != nil {
+		t.Fatalf("Test() 失败: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != fiber.StatusInternalServerError {
+		t.Fatalf("状态码 = %d, want 500", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(body), "secret redis") {
+		t.Fatalf("500 响应泄露了内部错误细节: %s", body)
+	}
+}
+
+func TestSetCacheHeadersAssetsAnd304(t *testing.T) {
+	tests := []struct {
+		name      string
+		path      string
+		status    int
+		wantCache string
+	}{
+		{"hashed asset 200", "/assets/index-abc123.js", fiber.StatusOK, immutableOneYearMaxAge},
+		{"hashed asset 304", "/assets/index-abc123.js", fiber.StatusNotModified, immutableOneYearMaxAge},
+		{"non-asset js 304", "/app.js", fiber.StatusNotModified, oneYearMaxAge},
+		{"dir path trailing slash", "/sub/", fiber.StatusOK, noCache},
+		{"uppercase HTML ext", "/INDEX.HTML", fiber.StatusOK, noCache},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			app := fiber.New()
+			app.Get("/*", func(c *fiber.Ctx) error {
+				c.Response().SetStatusCode(tt.status)
+				return setCacheHeaders(c)
+			})
+			resp, err := app.Test(httptest.NewRequest("GET", tt.path, nil))
+			if err != nil {
+				t.Fatalf("Test() 失败: %v", err)
+			}
+			defer resp.Body.Close()
+			if got := resp.Header.Get("Cache-Control"); got != tt.wantCache {
+				t.Fatalf("Cache-Control = %q, want %q", got, tt.wantCache)
+			}
+		})
+	}
+}
+
+func TestStaticBrowseDisabled(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "secret.txt"), []byte("hidden"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	app := fiber.New()
+	app.Static("/", dir, fiber.Static{
+		Compress:       false,
+		Browse:         false,
+		CacheDuration:  defaultStaticCacheTime,
+		ModifyResponse: setCacheHeaders,
+	})
+
+	resp, err := app.Test(httptest.NewRequest("GET", "/", nil))
+	if err != nil {
+		t.Fatalf("Test() 失败: %v", err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(body), "secret.txt") {
+		t.Fatalf("目录浏览未关闭，响应暴露了文件列表: %s", body)
+	}
+}
+
+func TestSecurityHeadersComplete(t *testing.T) {
+	app := fiber.New()
+	app.Use(securityHeadersMiddleware())
+	app.Get("/ok", func(c *fiber.Ctx) error { return c.SendString("ok") })
+
+	resp, err := app.Test(httptest.NewRequest("GET", "/ok", nil))
+	if err != nil {
+		t.Fatalf("Test() 失败: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if got := resp.Header.Get("Referrer-Policy"); got != "strict-origin-when-cross-origin" {
+		t.Fatalf("Referrer-Policy = %q", got)
+	}
+	if got := resp.Header.Get("Permissions-Policy"); got == "" {
+		t.Fatal("Permissions-Policy 缺失")
+	}
+	csp := resp.Header.Get("Content-Security-Policy")
+	for _, directive := range []string{"frame-ancestors 'none'", "object-src 'none'", "base-uri 'self'", "https://log.939593.xyz"} {
+		if !strings.Contains(csp, directive) {
+			t.Fatalf("CSP 缺少 %q: %s", directive, csp)
+		}
+	}
+}
+
+func TestShutdownIdempotentAndConfigDefaults(t *testing.T) {
+	srv := New()
+	app := srv.createApp()
+	if cfg := app.Config(); cfg.IdleTimeout != defaultIdleTimeout || cfg.BodyLimit != requestBodyLimit || !cfg.DisableStartupMessage {
+		t.Fatalf("Fiber 配置不符合预期: IdleTimeout=%v BodyLimit=%d DisableStartupMessage=%v",
+			cfg.IdleTimeout, cfg.BodyLimit, cfg.DisableStartupMessage)
+	}
+
+	if err := srv.Shutdown(context.Background()); err != nil {
+		t.Fatalf("首次 Shutdown 失败: %v", err)
+	}
+	if err := srv.Shutdown(context.Background()); err != nil {
+		t.Fatalf("重复 Shutdown 应幂等且无错误: %v", err)
+	}
 }
