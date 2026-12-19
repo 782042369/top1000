@@ -1,5 +1,5 @@
 # Docker Compose 配置 - Top1000 服务
-# Redis：使用外部实例（不在容器内启动）
+# 存储：内置 SQLite（持久化挂载到 /app/data，无需外部 Redis）
 #
 # 环境变量说明：
 # - .env 文件（若存在）通过 env_file 注入容器；不存在时也不会报错
@@ -15,18 +15,21 @@ services:
     #   context: .
     #   dockerfile: Dockerfile
     ports:
-      - "${PORT:-7066}:7066"
+      - "127.0.0.1:${PORT:-7066}:7066"
     restart: unless-stopped
     stop_signal: SIGTERM
     # 与服务端 defaultShutdownTimeout (30s) 对齐并预留 5s 缓冲
     stop_grace_period: 35s
 
-    # 安全加固：非 root 只读文件系统 + 丢弃全部 Linux Capabilities
+    # 安全加固：非 root 只读根文件系统（仅 /app/data 卷可写）+ 丢弃全部 Linux Capabilities
     read_only: true
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+
+    volumes:
+      - top1000-data:/app/data
 
     # 优先从 .env 加载环境变量；无 .env 时兼容直接通过环境/编排平台注入
     env_file:
@@ -35,8 +38,7 @@ services:
 
     # 可选：覆盖环境变量（优先级高于 env_file；严禁在此硬编码密钥）
     # environment:
-    #   - REDIS_ADDR=custom.redis.com:6379
-    #   - REDIS_DB=0
+    #   - SQLITE_PATH=/app/data/top1000.db
 
     # 内置健康检查：依赖镜像内 Go 二进制支持的 -healthcheck 子参数（请求 127.0.0.1:7066/healthz）
     healthcheck:
@@ -52,3 +54,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  top1000-data:

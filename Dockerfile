@@ -60,12 +60,15 @@ RUN pnpm build && \
     find dist -type d -exec chmod 0555 {} + && \
     find dist -type f -exec chmod 0444 {} +
 
-# 阶段三：提取 CA 证书与时区数据（复用已拉取的 golang:1.26-alpine，避免额外拉取 EOL 基础镜像）
+# 阶段三：提取 CA 证书与时区数据，并预先准备正确的目录权限（避免 COPY --chmod 剥离父目录 +x）
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS runtime-assets
 RUN apk add --no-cache ca-certificates tzdata && \
-    mkdir -p /out/etc/ssl/certs /out/usr/share/zoneinfo/Asia && \
+    mkdir -p /out/etc/ssl/certs /out/usr/share/zoneinfo/Asia /out/app/data && \
     cp /etc/ssl/certs/ca-certificates.crt /out/etc/ssl/certs/ca-certificates.crt && \
-    cp /usr/share/zoneinfo/Asia/Shanghai /out/usr/share/zoneinfo/Asia/Shanghai
+    cp /usr/share/zoneinfo/Asia/Shanghai /out/usr/share/zoneinfo/Asia/Shanghai && \
+    find /out/etc /out/usr -type d -exec chmod 0555 {} + && \
+    find /out/etc /out/usr -type f -exec chmod 0444 {} + && \
+    chmod 0755 /out/app/data
 
 # ============================================
 # 最终生产阶段：Scratch 空镜像 + 非 root 运行
@@ -77,9 +80,12 @@ LABEL org.opencontainers.image.title="Top1000 PT资源追踪系统" \
       org.opencontainers.image.description="Go + Vite 多阶段 Scratch 极简镜像" \
       org.opencontainers.image.licenses="MIT"
 
-# CA 证书（HTTPS 请求必需）与上海时区数据（使 TZ=Asia/Shanghai 在 Scratch 中实际生效）
-COPY --from=runtime-assets --chown=0:0 --chmod=0444 /out/etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=runtime-assets --chown=0:0 --chmod=0444 /out/usr/share/zoneinfo/Asia/Shanghai /usr/share/zoneinfo/Asia/Shanghai
+# CA 证书（HTTPS 请求必需）与上海时区数据（保留目录 0555 +x，确保非 root 可读取 /etc/resolv.conf 与证书/时区）
+COPY --from=runtime-assets --chown=0:0 /out/etc /etc
+COPY --from=runtime-assets --chown=0:0 /out/usr /usr
+
+# SQLite 数据目录（供非 root 65532:65532 读写数据库与 WAL 文件）
+COPY --from=runtime-assets --chown=65532:65532 /out/app/data /app/data
 
 # Go 二进制与前端静态产物（root 所有且只读，运行用户无写权限）
 COPY --from=service-builder --chown=0:0 --chmod=0555 /out/main /app/main
@@ -87,7 +93,8 @@ COPY --from=web-builder --chown=0:0 /app/web/dist /app/web-dist
 
 # PORT 保留用于兼容声明（服务端当前固定监听 7066）；TZ 依赖上方拷贝的 Shanghai 时区文件
 ENV PORT=7066 \
-    TZ=Asia/Shanghai
+    TZ=Asia/Shanghai \
+    SQLITE_PATH=/app/data/top1000.db
 
 EXPOSE 7066
 

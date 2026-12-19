@@ -6,9 +6,9 @@ import "errors"
 const (
 	errDataNotFound        = "数据不存在"
 	errSitesNotFound       = "站点数据不存在"
-	errRedisNotInitialized = "Redis客户端未初始化"
-	errRedisReadFailed     = "从Redis读取数据失败"
-	errRedisSaveFailed     = "保存数据到Redis失败"
+	errStoreNotInitialized = "SQLite存储未初始化"
+	errStoreReadFailed     = "从SQLite读取数据失败"
+	errStoreSaveFailed     = "保存数据到SQLite失败"
 	errJSONMarshalFailed   = "序列化数据失败"
 	errJSONUnmarshalFailed = "解析JSON失败"
 	errDataInvalid         = "数据验证失败"
@@ -19,5 +19,5 @@ const (
 var (
 	ErrDataNotFound        = errors.New(errDataNotFound)
 	ErrSitesNotFound       = errors.New(errSitesNotFound)
-	ErrRedisNotInitialized = errors.New(errRedisNotInitialized)
+	ErrStoreNotInitialized = errors.New(errStoreNotInitialized)
 )

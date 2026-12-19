@@ -5,23 +5,23 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"path/filepath"
 	"testing"
 	"time"
 	"top1000/internal/model"
-
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
 )
 
-func setupBenchStore(mr *miniredis.Miniredis) (*RedisStore, func()) {
-	oldClient := redisClient
+func setupBenchStore(b *testing.B) (*SQLiteStore, func()) {
+	b.Helper()
 	oldOut := log.Writer()
 	log.SetOutput(io.Discard)
-	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	redisClient = client
-	return NewRedisStore(client), func() {
-		_ = client.Close()
-		redisClient = oldClient
+	store, err := InitSQLite(filepath.Join(b.TempDir(), "bench.db"))
+	if err != nil {
+		log.SetOutput(oldOut)
+		b.Fatal(err)
+	}
+	return store, func() {
+		_ = CloseSQLite()
 		log.SetOutput(oldOut)
 	}
 }
@@ -44,13 +44,7 @@ func makeBenchmarkProcessedData(count int) model.ProcessedData {
 }
 
 func BenchmarkIsDataExpired1000(b *testing.B) {
-	mr, err := miniredis.Run()
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer mr.Close()
-
-	store, cleanup := setupBenchStore(mr)
+	store, cleanup := setupBenchStore(b)
 	defer cleanup()
 	ctx := context.Background()
 	if err := store.SaveData(ctx, makeBenchmarkProcessedData(1000)); err != nil {
@@ -67,13 +61,7 @@ func BenchmarkIsDataExpired1000(b *testing.B) {
 }
 
 func BenchmarkLoadData1000(b *testing.B) {
-	mr, err := miniredis.Run()
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer mr.Close()
-
-	store, cleanup := setupBenchStore(mr)
+	store, cleanup := setupBenchStore(b)
 	defer cleanup()
 	ctx := context.Background()
 	if err := store.SaveData(ctx, makeBenchmarkProcessedData(1000)); err != nil {
@@ -84,6 +72,23 @@ func BenchmarkLoadData1000(b *testing.B) {
 	for b.Loop() {
 		data, err := store.LoadData(ctx)
 		if err != nil || len(data.Items) != 1000 {
+			b.Fatalf("err=%v", err)
+		}
+	}
+}
+
+func BenchmarkLoadDataRaw1000(b *testing.B) {
+	store, cleanup := setupBenchStore(b)
+	defer cleanup()
+	ctx := context.Background()
+	if err := store.SaveData(ctx, makeBenchmarkProcessedData(1000)); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		raw, err := store.LoadDataRaw(ctx)
+		if err != nil || len(raw) == 0 {
 			b.Fatalf("err=%v", err)
 		}
 	}

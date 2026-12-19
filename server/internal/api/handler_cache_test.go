@@ -313,10 +313,10 @@ func TestFallbackToMemoryCacheWhenStoreFails(t *testing.T) {
 	}
 	_ = resp1.Body.Close()
 
-	// 模拟 Redis 故障且本地 TTL 已过：应降级返回旧内存快照。
+	// 模拟存储故障且本地 TTL 已过：应降级返回旧内存快照。
 	store.mu.Lock()
-	store.loadErr = errors.New("redis down")
-	store.existsErr = errors.New("redis down")
+	store.loadErr = errors.New("storage down")
+	store.existsErr = errors.New("storage down")
 	store.mu.Unlock()
 	current = current.Add(2 * time.Minute)
 

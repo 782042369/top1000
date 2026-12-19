@@ -306,7 +306,7 @@ func TestHealthzEndpoint(t *testing.T) {
 func TestCustomErrorHandlerHidesInternalError(t *testing.T) {
 	app := fiber.New(fiber.Config{ErrorHandler: customErrorHandler})
 	app.Get("/boom", func(c *fiber.Ctx) error {
-		return errors.New("secret redis password or internal path")
+		return errors.New("secret internal password or internal path")
 	})
 
 	resp, err := app.Test(httptest.NewRequest("GET", "/boom", nil))
@@ -319,7 +319,7 @@ func TestCustomErrorHandlerHidesInternalError(t *testing.T) {
 		t.Fatalf("状态码 = %d, want 500", resp.StatusCode)
 	}
 	body, _ := io.ReadAll(resp.Body)
-	if strings.Contains(string(body), "secret redis") {
+	if strings.Contains(string(body), "secret internal") {
 		t.Fatalf("500 响应泄露了内部错误细节: %s", body)
 	}
 }

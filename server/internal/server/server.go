@@ -56,7 +56,7 @@ var healthzPayload = []byte(`{"status":"ok"}`)
 // Server 服务器结构体（保持状态，方便测试和优雅关闭）
 type Server struct {
 	app          *fiber.App
-	store        *storage.RedisStore
+	store        *storage.SQLiteStore
 	handler      *api.Handler
 	cfg          *config.Config
 	listenAddr   string
@@ -93,14 +93,14 @@ func (s *Server) Start(ctx context.Context) error {
 	log.Println("   Top1000 服务正在启动...")
 	log.Println(separator)
 
-	log.Println("正在初始化Redis连接...")
-	store, err := storage.InitRedis()
+	log.Println("正在初始化SQLite存储...")
+	store, err := storage.InitSQLite(s.cfg.SQLitePath)
 	if err != nil {
 		s.cancel()
-		return fmt.Errorf("Redis初始化失败: %w", err)
+		return fmt.Errorf("SQLite初始化失败: %w", err)
 	}
 	s.store = store
-	log.Println("Redis初始化成功")
+	log.Println("SQLite初始化成功")
 
 	s.app = s.createApp()
 
@@ -165,7 +165,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return s.shutdownWithTimeout(ctx)
 }
 
-// shutdownWithTimeout 带超时的幂等关闭（顺序：取消后台任务 -> 排空 HTTP -> 等待后台 -> 关闭 Redis）
+// shutdownWithTimeout 带超时的幂等关闭（顺序：取消后台任务 -> 排空 HTTP -> 等待后台 -> 关闭 SQLite）
 func (s *Server) shutdownWithTimeout(ctx context.Context) error {
 	s.shutdownOnce.Do(func() {
 		s.cancel()
@@ -186,12 +186,12 @@ func (s *Server) shutdownWithTimeout(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 
-		log.Println("正在关闭Redis连接...")
-		if err := storage.CloseRedis(); err != nil {
-			log.Printf("关闭Redis连接失败: %v", err)
+		log.Println("正在关闭SQLite连接...")
+		if err := storage.CloseSQLite(); err != nil {
+			log.Printf("关闭SQLite连接失败: %v", err)
 			errs = append(errs, err)
 		} else {
-			log.Println("Redis连接已关闭")
+			log.Println("SQLite连接已关闭")
 		}
 
 		httpclient.CloseIdleConnections()
@@ -399,7 +399,7 @@ func (s *Server) printStartupInfo() {
 	separator := strings.Repeat("=", separatorLength)
 	log.Println(separator)
 	log.Printf("服务已启动，监听地址: %s", s.listenAddr)
-	log.Printf("存储方式: Redis (%s)", s.cfg.RedisAddr)
+	log.Printf("存储方式: SQLite (%s)", s.cfg.SQLitePath)
 	log.Println("缓存策略: 内存预序列化 + Gzip 预压缩 + ETag/304")
 	log.Println("安全措施: 安全响应头、CSP、关闭目录浏览")
 	log.Println("健康检查: GET " + healthzPath)

@@ -16,131 +16,78 @@ func resetConfig() {
 
 func TestLoad(t *testing.T) {
 	tests := []struct {
-		name    string
-		setup   func() func()
-		wantErr bool
-		check   func(*Config) error
+		name  string
+		setup func() func()
+		check func(*Config)
 	}{
 		{
 			name: "从环境变量加载配置",
 			setup: func() func() {
-				os.Setenv("REDIS_ADDR", "localhost:6379")
-				os.Setenv("REDIS_PASSWORD", "password123")
-				os.Setenv("REDIS_DB", "2")
+				os.Setenv("SQLITE_PATH", "/tmp/custom-top1000.db")
 				os.Setenv("IYUU_SIGN", "test_sign")
 				return func() {
-					os.Unsetenv("REDIS_ADDR")
-					os.Unsetenv("REDIS_PASSWORD")
-					os.Unsetenv("REDIS_DB")
+					os.Unsetenv("SQLITE_PATH")
 					os.Unsetenv("IYUU_SIGN")
 				}
 			},
-			wantErr: false,
-			check: func(cfg *Config) error {
-				if cfg.RedisAddr != "localhost:6379" {
-					t.Errorf("RedisAddr = %v, want %v", cfg.RedisAddr, "localhost:6379")
-				}
-				if cfg.RedisPassword != "password123" {
-					t.Errorf("RedisPassword = %v, want %v", cfg.RedisPassword, "password123")
-				}
-				if cfg.RedisDB != 2 {
-					t.Errorf("RedisDB = %v, want %v", cfg.RedisDB, 2)
+			check: func(cfg *Config) {
+				if cfg.SQLitePath != "/tmp/custom-top1000.db" {
+					t.Errorf("SQLitePath = %q, want %q", cfg.SQLitePath, "/tmp/custom-top1000.db")
 				}
 				if cfg.IYYUSign != "test_sign" {
-					t.Errorf("IYYUSign = %v, want %v", cfg.IYYUSign, "test_sign")
+					t.Errorf("IYYUSign = %q, want %q", cfg.IYYUSign, "test_sign")
 				}
-				return nil
 			},
 		},
 		{
 			name: "使用默认值",
 			setup: func() func() {
-				os.Unsetenv("REDIS_ADDR")
-				os.Unsetenv("REDIS_PASSWORD")
-				os.Unsetenv("REDIS_DB")
+				os.Unsetenv("SQLITE_PATH")
 				os.Unsetenv("IYUU_SIGN")
+				os.Unsetenv("INSECURE_SKIP_VERIFY")
 				return func() {}
 			},
-			wantErr: false,
-			check: func(cfg *Config) error {
-				if cfg.RedisAddr != "" {
-					t.Errorf("RedisAddr = %v, want empty", cfg.RedisAddr)
-				}
-				if cfg.RedisPassword != "" {
-					t.Errorf("RedisPassword = %v, want empty", cfg.RedisPassword)
-				}
-				if cfg.RedisDB != DefaultRedisDB {
-					t.Errorf("RedisDB = %v, want %v", cfg.RedisDB, DefaultRedisDB)
+			check: func(cfg *Config) {
+				if cfg.SQLitePath != DefaultSQLitePath {
+					t.Errorf("SQLitePath = %q, want %q", cfg.SQLitePath, DefaultSQLitePath)
 				}
 				if cfg.IYYUSign != "" {
-					t.Errorf("IYYUSign = %v, want empty", cfg.IYYUSign)
+					t.Errorf("IYYUSign = %q, want empty", cfg.IYYUSign)
 				}
-				return nil
+				if cfg.InsecureSkipVerify {
+					t.Errorf("InsecureSkipVerify = true, want false")
+				}
 			},
 		},
 		{
-			name: "REDIS_DB无效时使用默认值",
+			name: "SQLITE_PATH空白回退默认值且忽略布尔大小写",
 			setup: func() func() {
-				os.Setenv("REDIS_ADDR", "localhost:6379")
-				os.Setenv("REDIS_PASSWORD", "password123")
-				os.Setenv("REDIS_DB", "invalid")
-				return func() {
-					os.Unsetenv("REDIS_ADDR")
-					os.Unsetenv("REDIS_PASSWORD")
-					os.Unsetenv("REDIS_DB")
-				}
-			},
-			wantErr: false,
-			check: func(cfg *Config) error {
-				if cfg.RedisDB != DefaultRedisDB {
-					t.Errorf("RedisDB = %v, want %v (default)", cfg.RedisDB, DefaultRedisDB)
-				}
-				return nil
-			},
-		},
-		{
-			name: "REDIS_DB负数回退默认值且忽略地址空白与布尔大小写",
-			setup: func() func() {
-				os.Setenv("REDIS_ADDR", "  localhost:6379  ")
-				os.Setenv("REDIS_PASSWORD", "  secret  ")
-				os.Setenv("REDIS_DB", "-3")
+				os.Setenv("SQLITE_PATH", "   ")
 				os.Setenv("INSECURE_SKIP_VERIFY", " TRUE ")
 				return func() {
-					os.Unsetenv("REDIS_ADDR")
-					os.Unsetenv("REDIS_PASSWORD")
-					os.Unsetenv("REDIS_DB")
+					os.Unsetenv("SQLITE_PATH")
 					os.Unsetenv("INSECURE_SKIP_VERIFY")
 				}
 			},
-			wantErr: false,
-			check: func(cfg *Config) error {
-				if cfg.RedisAddr != "localhost:6379" {
-					t.Errorf("RedisAddr = %q, want %q", cfg.RedisAddr, "localhost:6379")
-				}
-				if cfg.RedisPassword != "  secret  " {
-					t.Errorf("RedisPassword = %q, want exact %q", cfg.RedisPassword, "  secret  ")
-				}
-				if cfg.RedisDB != DefaultRedisDB {
-					t.Errorf("RedisDB = %v, want %v", cfg.RedisDB, DefaultRedisDB)
+			check: func(cfg *Config) {
+				if cfg.SQLitePath != DefaultSQLitePath {
+					t.Errorf("SQLitePath = %q, want %q", cfg.SQLitePath, DefaultSQLitePath)
 				}
 				if !cfg.InsecureSkipVerify {
 					t.Errorf("InsecureSkipVerify = false, want true")
 				}
-				return nil
 			},
 		},
 		{
-			name: "INSECURE_SKIP_VERIFY 支持 false/invalid",
+			name: "INSECURE_SKIP_VERIFY 支持 false",
 			setup: func() func() {
 				os.Setenv("INSECURE_SKIP_VERIFY", "false")
 				return func() { os.Unsetenv("INSECURE_SKIP_VERIFY") }
 			},
-			wantErr: false,
-			check: func(cfg *Config) error {
+			check: func(cfg *Config) {
 				if cfg.InsecureSkipVerify {
 					t.Errorf("InsecureSkipVerify = true, want false")
 				}
-				return nil
 			},
 		},
 	}
@@ -151,10 +98,7 @@ func TestLoad(t *testing.T) {
 			cleanup := tt.setup()
 			defer cleanup()
 
-			cfg := Load()
-			if err := tt.check(cfg); err != nil {
-				t.Errorf("Load() check failed: %v", err)
-			}
+			tt.check(Load())
 		})
 	}
 }
@@ -162,78 +106,34 @@ func TestLoad(t *testing.T) {
 func TestValidate(t *testing.T) {
 	tests := []struct {
 		name        string
-		setup       func() func()
+		cfg         *Config
 		wantErr     bool
 		errContains string
 	}{
 		{
-			name: "有效配置",
-			setup: func() func() {
-				appConfig.Store(&Config{
-					RedisAddr:     "localhost:6379",
-					RedisPassword: "password123",
-					RedisDB:       0,
-					IYYUSign:      "",
-				})
-				return func() { resetConfig() }
-			},
+			name:    "有效配置",
+			cfg:     &Config{SQLitePath: DefaultSQLitePath},
 			wantErr: false,
 		},
 		{
-			name: "缺少REDIS_ADDR",
-			setup: func() func() {
-				appConfig.Store(&Config{
-					RedisAddr:     "",
-					RedisPassword: "password123",
-					RedisDB:       0,
-				})
-				return func() { resetConfig() }
-			},
+			name:        "SQLITE_PATH为空",
+			cfg:         &Config{SQLitePath: "   "},
 			wantErr:     true,
-			errContains: "REDIS_ADDR",
-		},
-		{
-			name: "缺少REDIS_PASSWORD",
-			setup: func() func() {
-				appConfig.Store(&Config{
-					RedisAddr:     "localhost:6379",
-					RedisPassword: "",
-					RedisDB:       0,
-				})
-				return func() { resetConfig() }
-			},
-			wantErr:     true,
-			errContains: "REDIS_PASSWORD",
-		},
-		{
-			name: "同时缺少REDIS_ADDR和REDIS_PASSWORD",
-			setup: func() func() {
-				appConfig.Store(&Config{
-					RedisAddr:     "",
-					RedisPassword: "",
-					RedisDB:       0,
-				})
-				return func() { resetConfig() }
-			},
-			wantErr:     true,
-			errContains: "REDIS_ADDR",
+			errContains: "SQLITE_PATH",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cleanup := tt.setup()
-			defer cleanup()
+			appConfig.Store(tt.cfg)
+			defer resetConfig()
 
 			err := Validate()
 			if (err != nil) != tt.wantErr {
-				t.Errorf("Validate() error = %v, wantErr %v", err, tt.wantErr)
-				return
+				t.Fatalf("Validate() error = %v, wantErr %v", err, tt.wantErr)
 			}
-			if err != nil && tt.errContains != "" {
-				if !strings.Contains(err.Error(), tt.errContains) {
-					t.Errorf("Validate() error = %v, 期望包含 %v", err, tt.errContains)
-				}
+			if err != nil && tt.errContains != "" && !strings.Contains(err.Error(), tt.errContains) {
+				t.Fatalf("Validate() error = %v, want contains %q", err, tt.errContains)
 			}
 		})
 	}
@@ -242,17 +142,14 @@ func TestValidate(t *testing.T) {
 func TestGet(t *testing.T) {
 	t.Run("首次调用返回配置", func(t *testing.T) {
 		resetConfig()
-		cfg := Get()
-		if cfg == nil {
+		if Get() == nil {
 			t.Error("Get() 返回 nil")
 		}
 	})
 
 	t.Run("多次调用返回相同实例(单例模式)", func(t *testing.T) {
 		resetConfig()
-		cfg1 := Get()
-		cfg2 := Get()
-		if cfg1 != cfg2 {
+		if Get() != Get() {
 			t.Error("Get() 未遵循单例模式，返回了不同实例")
 		}
 	})
@@ -288,7 +185,6 @@ func TestGet(t *testing.T) {
 	})
 }
 
-// TestGetEnvGeneric 测试泛型环境变量解析函数（Go 1.26）
 func TestGetEnvGeneric(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -331,7 +227,6 @@ func TestGetEnvGeneric(t *testing.T) {
 			cleanup := tt.setup()
 			defer cleanup()
 
-			// Go 1.26: 使用泛型函数 getEnvGeneric
 			parser := func(s string) (int, bool) {
 				i, err := strconv.Atoi(s)
 				return i, err == nil

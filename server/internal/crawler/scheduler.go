@@ -396,11 +396,11 @@ func PreloadData(store storage.DataStore) {
 	defer cancel()
 
 	if !checkDataLoadRequired(ctx, store) {
-		log.Println("[爬虫] Redis中已有新鲜数据，无需预加载")
+		log.Println("[爬虫] SQLite中已有新鲜数据，无需预加载")
 		return
 	}
 
-	log.Println("[爬虫] Redis中无数据或数据过期，开始预加载...")
+	log.Println("[爬虫] SQLite中无数据或数据过期，开始预加载...")
 	NewFetcher().PreloadData(ctx, store)
 }
 
@@ -446,5 +446,5 @@ func (f *Fetcher) PreloadData(ctx context.Context, store storage.DataStore) {
 		return
 	}
 
-	log.Printf("[爬虫] 预加载成功，已存入Redis（共 %d 条记录）", len(data.Items))
+	log.Printf("[爬虫] 预加载成功，已存入SQLite（共 %d 条记录）", len(data.Items))
 }

@@ -77,7 +77,7 @@ type SitesFetcher interface {
 	FetchSitesData(ctx context.Context, sign string) (json.RawMessage, error)
 }
 
-// rawDataLoader 可选接口（如 *storage.RedisStore），允许直接读取原始 JSON 字节避免反序列化再序列化。
+// rawDataLoader 可选接口（如 *storage.SQLiteStore），允许直接读取原始 JSON 字节避免反序列化再序列化。
 type rawDataLoader interface {
 	LoadDataRaw(ctx context.Context) (json.RawMessage, error)
 }
@@ -195,7 +195,7 @@ func (h *Handler) RegisterRoutes(app *fiber.App) {
 	app.Get("/sites.json", h.GetSitesData)
 }
 
-// WarmupTop1000 预热 Top1000 内存缓存与 Redis 数据（与并发 HTTP 请求共享 singleflight）。
+// WarmupTop1000 预热 Top1000 内存缓存与 SQLite 数据（与并发 HTTP 请求共享 singleflight）。
 func (h *Handler) WarmupTop1000(ctx context.Context) error {
 	_, err := h.flights.Do(ctx, h.bgContext(), defaultRefreshTimeout, flightKeyTop1000, h.loadOrRefreshTop1000)
 	return err
@@ -229,7 +229,7 @@ func (h *Handler) loadOrRefreshTop1000(ctx context.Context) (*cachedResponse, er
 		return prev, nil
 	}
 
-	// 支持 rawDataLoader（如 RedisStore）时，仅一次读取即可同时判定存在性、过期与复用原始 JSON 字节。
+	// 支持 rawDataLoader（如 SQLiteStore）时，仅一次读取即可同时判定存在性、过期与复用原始 JSON 字节。
 	if loader, ok := h.store.(rawDataLoader); ok {
 		return h.loadOrRefreshTop1000Raw(ctx, loader, prev, now)
 	}
