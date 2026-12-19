@@ -64,6 +64,8 @@ const state: AppState = {
 
 let gridApi: GridApi<DataType> | null = null
 let requestController: AbortController | null = null
+let statusRetryController: AbortController | null = null
+let fatalRetryController: AbortController | null = null
 const listenerController = new AbortController()
 
 function getExportFileName(extension: 'csv' | 'xlsx'): string {
@@ -94,6 +96,8 @@ function renderStatusBar(): void {
   if (!statusBar) {
     return
   }
+  statusRetryController?.abort()
+  statusRetryController = null
   statusBar.replaceChildren()
   statusBar.classList.remove('toolbar-status--error')
 
@@ -113,9 +117,10 @@ function renderStatusBar(): void {
     retryBtn.type = 'button'
     retryBtn.className = 'toolbar-retry-btn'
     retryBtn.textContent = '重试配置'
+    statusRetryController = new AbortController()
     retryBtn.addEventListener('click', () => {
       void retrySitesConfig()
-    }, { signal: listenerController.signal })
+    }, { once: true, signal: statusRetryController.signal })
     statusBar.append(msg, retryBtn)
     return
   }
@@ -136,6 +141,8 @@ function renderStatusBar(): void {
 
 function renderFatalError(rootElement: HTMLElement, message: string): void {
   destroyGrid()
+  fatalRetryController?.abort()
+  fatalRetryController = new AbortController()
   rootElement.replaceChildren()
 
   const wrapper = document.createElement('div')
@@ -153,7 +160,7 @@ function renderFatalError(rootElement: HTMLElement, message: string): void {
   retryBtn.textContent = '重新加载'
   retryBtn.addEventListener('click', () => {
     void loadAllData()
-  }, { signal: listenerController.signal })
+  }, { once: true, signal: fatalRetryController.signal })
 
   wrapper.append(title, desc, retryBtn)
   rootElement.appendChild(wrapper)
@@ -185,6 +192,8 @@ function ensureGrid(rootElement: HTMLElement): GridApi<DataType> {
   if (gridApi) {
     return gridApi
   }
+  fatalRetryController?.abort()
+  fatalRetryController = null
   rootElement.replaceChildren()
 
   const gridOptions: GridOptions<DataType> = {
@@ -328,6 +337,9 @@ function setupExportButtons(): void {
     try {
       const columnIds = getExportColumnIds(gridApi)
       const { exportGridToExcel } = await import('./utils/excelExport')
+      if (!gridApi || !state.top1000Ready || listenerController.signal.aborted) {
+        return
+      }
       exportGridToExcel(
         gridApi,
         buildExportColumnDefs(columnIds),
@@ -335,13 +347,18 @@ function setupExportButtons(): void {
       )
     }
     catch (error) {
+      if (listenerController.signal.aborted) {
+        return
+      }
       console.error('导出 Excel 失败:', error)
       state.exportError = '导出 Excel 失败，请重试'
     }
     finally {
       state.exportingExcel = false
-      updateExportButtonsDisabled()
-      renderStatusBar()
+      if (!listenerController.signal.aborted) {
+        updateExportButtonsDisabled()
+        renderStatusBar()
+      }
     }
   }, { signal })
 }
@@ -350,6 +367,10 @@ function handlePageHide(event: PageTransitionEvent): void {
   if (event.persisted) {
     return
   }
+  statusRetryController?.abort()
+  statusRetryController = null
+  fatalRetryController?.abort()
+  fatalRetryController = null
   requestController?.abort()
   listenerController.abort()
   destroyGrid()
