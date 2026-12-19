@@ -333,6 +333,10 @@ func TestSetCacheHeadersAssetsAnd304(t *testing.T) {
 	}{
 		{"hashed asset 200", "/assets/index-abc123.js", fiber.StatusOK, immutableOneYearMaxAge},
 		{"hashed asset 304", "/assets/index-abc123.js", fiber.StatusNotModified, immutableOneYearMaxAge},
+		{"vite js chunk 200", "/js/index-abc123.js", fiber.StatusOK, immutableOneYearMaxAge},
+		{"vite js chunk 304", "/js/index-abc123.js", fiber.StatusNotModified, immutableOneYearMaxAge},
+		{"vite css asset 200", "/css/index-abc123.css", fiber.StatusOK, immutableOneYearMaxAge},
+		{"vite css asset 304", "/css/index-abc123.css", fiber.StatusNotModified, immutableOneYearMaxAge},
 		{"non-asset js 304", "/app.js", fiber.StatusNotModified, oneYearMaxAge},
 		{"dir path trailing slash", "/sub/", fiber.StatusOK, noCache},
 		{"uppercase HTML ext", "/INDEX.HTML", fiber.StatusOK, noCache},

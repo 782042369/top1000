@@ -17,6 +17,7 @@ import (
 
 	"top1000/internal/api"
 	"top1000/internal/config"
+	"top1000/internal/httpclient"
 	"top1000/internal/storage"
 
 	"github.com/gofiber/fiber/v2"
@@ -192,6 +193,8 @@ func (s *Server) shutdownWithTimeout(ctx context.Context) error {
 		} else {
 			log.Println("Redis连接已关闭")
 		}
+
+		httpclient.CloseIdleConnections()
 
 		s.shutdownErr = errors.Join(errs...)
 		if s.shutdownErr == nil {
@@ -369,7 +372,7 @@ func setCacheHeaders(c *fiber.Ctx) error {
 	status := c.Response().StatusCode()
 
 	if !isHTML && (status == fiber.StatusOK || status == fiber.StatusNotModified) {
-		if strings.HasPrefix(path, "/assets/") {
+		if isImmutableAssetPath(path) {
 			c.Response().Header.Set(fiber.HeaderCacheControl, immutableOneYearMaxAge)
 		} else {
 			c.Response().Header.Set(fiber.HeaderCacheControl, oneYearMaxAge)
@@ -382,6 +385,13 @@ func setCacheHeaders(c *fiber.Ctx) error {
 	c.Response().Header.Set("Pragma", "no-cache")
 	c.Response().Header.Set("Expires", "0")
 	return nil
+}
+
+// isImmutableAssetPath 匹配 Vite 产出的带 hash 静态资源目录（/js/、/css/、/assets/）。
+func isImmutableAssetPath(path string) bool {
+	return strings.HasPrefix(path, "/assets/") ||
+		strings.HasPrefix(path, "/js/") ||
+		strings.HasPrefix(path, "/css/")
 }
 
 // printStartupInfo 打印启动信息

@@ -524,17 +524,17 @@ func TestSitesFetcherClientReuseAndValidation(t *testing.T) {
 	f := &defaultSitesFetcher{
 		getConfig: func() *config.Config { return &config.Config{} },
 	}
-	c1 := f.httpClient(false)
-	c2 := f.httpClient(false)
-	c3 := f.httpClient(true)
-	if c1 != c2 {
-		t.Fatal("相同 TLS 配置应复用同一 *http.Client")
+	c1 := f.httpClient(context.Background(), false)
+	c2 := f.httpClient(context.Background(), false)
+	c3 := f.httpClient(context.Background(), true)
+	if c1.Transport == nil || c1.Transport != c2.Transport {
+		t.Fatal("相同 TLS 配置应复用同一 Transport")
 	}
-	if c1 == c3 {
-		t.Fatal("不同 TLS 配置应使用独立 *http.Client")
+	if c1.Transport == c3.Transport {
+		t.Fatal("不同 TLS 配置应使用独立 Transport")
 	}
 
-	// 验证复用客户端可正常完成请求。
+	// 验证复用 Transport 的客户端可正常完成请求。
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
@@ -558,6 +558,102 @@ func TestSitesFetcherClientReuseAndValidation(t *testing.T) {
 	if parsed.Query().Get("sign") != "a+b&c=1" {
 		t.Fatalf("sign 参数编码不正确: %q", parsed.Query().Get("sign"))
 	}
+}
+
+func TestRawDataLoaderSkipsLoadDataAndHandlesFallback(t *testing.T) {
+	current := time.Date(2026, 6, 1, 12, 0, 0, 0, shanghaiLocation)
+	rawFresh := json.RawMessage(`{"time":"` + current.Format(dataTimeLayout) + `","items":[{"id":1,"siteName":"原始直读","siteid":"101"}]}`)
+	rawStale := json.RawMessage(`{"time":"` + current.Add(-48*time.Hour).Format(dataTimeLayout) + `","items":[{"id":1,"siteName":"旧原始数据","siteid":"102"}]}`)
+
+	store := &fakeRawDataStore{raw: rawFresh}
+	crawler := &syncCrawler{err: errors.New("crawler down")}
+	h := newHandler(store, &stubSitesStore{}, &syncUpdateLock{}, crawler, &syncSitesFetcher{}, func() *config.Config { return &config.Config{} })
+	h.now = func() time.Time { return current }
+
+	app := fiber.New(fiber.Config{DisableStartupMessage: true})
+	h.RegisterRoutes(app)
+
+	// 1. 新鲜数据：仅调用 1 次 LoadDataRaw，不触发 LoadData / DataExists / IsDataExpired。
+	resp1, err := app.Test(httptest.NewRequest("GET", "/top1000.json", nil))
+	if err != nil || resp1.StatusCode != fiber.StatusOK {
+		t.Fatalf("直读请求失败: status=%d err=%v", resp1.StatusCode, err)
+	}
+	var body1 model.ProcessedData
+	decodeResponse(t, resp1, &body1)
+	_ = resp1.Body.Close()
+	if body1.Items[0].SiteName != "原始直读" {
+		t.Fatalf("返回数据不正确: %+v", body1.Items)
+	}
+	if store.rawCalls.Load() != 1 || store.loadCalls.Load() != 0 || store.existsCalls.Load() != 0 || store.expiredCalls.Load() != 0 {
+		t.Fatalf("预期仅调用 LoadDataRaw=1，实际 raw=%d load=%d exists=%d expired=%d",
+			store.rawCalls.Load(), store.loadCalls.Load(), store.existsCalls.Load(), store.expiredCalls.Load())
+	}
+
+	// 2. 过期且刷新失败：直接复用刚读到的 rawStale 兜底返回，不再额外读存储。
+	store.mu.Lock()
+	store.raw = rawStale
+	store.mu.Unlock()
+	current = current.Add(2 * time.Minute)
+	resp2, err := app.Test(httptest.NewRequest("GET", "/top1000.json", nil))
+	if err != nil || resp2.StatusCode != fiber.StatusOK {
+		t.Fatalf("过期兜底请求失败: status=%d err=%v", resp2.StatusCode, err)
+	}
+	var body2 model.ProcessedData
+	decodeResponse(t, resp2, &body2)
+	_ = resp2.Body.Close()
+	if body2.Items[0].SiteName != "旧原始数据" {
+		t.Fatalf("预期返回旧原始数据，得到 %+v", body2.Items)
+	}
+	if store.rawCalls.Load() != 2 || store.loadCalls.Load() != 0 || crawler.calls.Load() != 1 {
+		t.Fatalf("预期 raw=2 load=0 crawler=1，实际 raw=%d load=%d crawler=%d",
+			store.rawCalls.Load(), store.loadCalls.Load(), crawler.calls.Load())
+	}
+}
+
+type fakeRawDataStore struct {
+	mu           sync.Mutex
+	raw          json.RawMessage
+	rawErr       error
+	rawCalls     atomic.Int64
+	loadCalls    atomic.Int64
+	existsCalls  atomic.Int64
+	expiredCalls atomic.Int64
+}
+
+func (s *fakeRawDataStore) LoadDataRaw(context.Context) (json.RawMessage, error) {
+	s.rawCalls.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.rawErr != nil {
+		return nil, s.rawErr
+	}
+	return append(json.RawMessage(nil), s.raw...), nil
+}
+
+func (s *fakeRawDataStore) LoadData(context.Context) (*model.ProcessedData, error) {
+	s.loadCalls.Add(1)
+	return nil, errors.New("unexpected LoadData call")
+}
+
+func (s *fakeRawDataStore) SaveData(_ context.Context, data model.ProcessedData) error {
+	b, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.raw = b
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *fakeRawDataStore) DataExists(context.Context) (bool, error) {
+	s.existsCalls.Add(1)
+	return true, nil
+}
+
+func (s *fakeRawDataStore) IsDataExpired(context.Context) (bool, error) {
+	s.expiredCalls.Add(1)
+	return false, nil
 }
 
 type countingDataStore struct {
