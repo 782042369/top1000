@@ -14,10 +14,14 @@
     /* Linting */
     "strict": true,
     "noFallthroughCasesInSwitch": true,
+    "noImplicitOverride": true,
+    "noImplicitReturns": true,
+    "noUncheckedIndexedAccess": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noEmit": true,
     "isolatedModules": true,
+    "verbatimModuleSyntax": true,
     "skipLibCheck": true
   },
   "references": [
@@ -25,5 +29,5 @@
       "path": "./tsconfig.node.json"
     }
   ],
-  "include": ["src", "union-lotto", "@types"]
+  "include": ["src"]
 }

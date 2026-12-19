@@ -1,11 +1,3 @@
-/*
- * @Author: yanghongxuan
- * @Date: 2025-02-08 21:31:56
- * @Description:
- * @LastEditTime: 2025-04-08 14:44:06
- * @LastEditors: yanghongxuan
- */
-
 /** 种子详情 */
 export interface DataType {
   /** 站点名称 */
@@ -16,13 +8,33 @@ export interface DataType {
   duplication: string
   /** 文件大小 */
   size: string
-  /** ID */
+  /** 序号 */
   id: number
 }
-/** 接口返回 */
+
+/** Top1000 接口返回 */
 export interface ResDataType {
   /** 种子列表 */
   items: DataType[]
   /** 更新时间 */
   time: string
+}
+
+/** 站点配置项 */
+export interface SiteConfig {
+  id: number
+  site: string
+  nickname: string
+  base_url: string
+  download_page: string
+  details_page: string
+  is_https: number
+  cookie_required: number
+}
+
+/** 站点列表接口返回 */
+export interface SitesApiResponse {
+  data?: {
+    sites?: SiteConfig[]
+  }
 }

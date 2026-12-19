@@ -2,30 +2,43 @@ import type { ICellRendererParams } from 'ag-grid-community'
 
 import type { DataType } from '../types'
 
-import { ptUrlConfig } from './config'
+import { getSiteUrlConfig } from './config'
 
-export function operationRender(params: ICellRendererParams): string | null {
-  const data = params.data as DataType
-  const { siteName, siteid } = data
+function createExternalLink(href: string, label: string): HTMLAnchorElement {
+  const link = document.createElement('a')
+  link.href = href
+  link.target = '_blank'
+  link.rel = 'noopener noreferrer'
+  link.textContent = label
+  return link
+}
 
-  const urlConfig = ptUrlConfig[siteName]
+export function operationRender(params: ICellRendererParams<DataType>): HTMLElement | null {
+  const data = params.data
+  if (!data) {
+    return null
+  }
+
+  const urlConfig = getSiteUrlConfig(data.siteName)
   if (!urlConfig) {
     return null
   }
 
-  const detailsUrl = urlConfig.details(siteid)
-  const downloadUrl = urlConfig.download(siteid)
+  const detailsUrl = urlConfig.details(data.siteid)
+  const downloadUrl = urlConfig.download(data.siteid)
+  if (!detailsUrl && !downloadUrl) {
+    return null
+  }
 
-  return renderLinks(detailsUrl, downloadUrl)
-}
+  const container = document.createElement('div')
+  container.className = 'op-links'
 
-function renderLinks(detailsUrl: string, downloadUrl?: string): string {
-  const downloadLink = downloadUrl
-    ? `<a href="${downloadUrl}" target="_blank" rel="noreferrer" style="margin-left:10px">下载种子</a>`
-    : ''
+  if (detailsUrl) {
+    container.appendChild(createExternalLink(detailsUrl, '查看详情'))
+  }
+  if (downloadUrl) {
+    container.appendChild(createExternalLink(downloadUrl, '下载种子'))
+  }
 
-  return `<div>
-    <a href="${detailsUrl}" target="_blank" rel="noreferrer">查看详情</a>
-    ${downloadLink}
-  </div>`
+  return container
 }
