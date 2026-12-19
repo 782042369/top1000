@@ -5,8 +5,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -488,4 +490,136 @@ func oneOf(err1, err2 error, want1, want2 error) bool {
 		return errors.Is(err, want)
 	}
 	return (matches(err1, want1) && matches(err2, want2)) || (matches(err1, want2) && matches(err2, want1))
+}
+
+func TestFetcherRetryAndSafety(t *testing.T) {
+	t.Run("临时502会自动重试并成功", func(t *testing.T) {
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				http.Error(w, "temporary", http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write([]byte(validTop1000Payload))
+		}))
+		defer server.Close()
+
+		fetcher := newTestFetcher(server.URL)
+		fetcher.maxRetries = 2
+		data, err := fetcher.FetchWithContext(context.Background())
+		if err != nil {
+			t.Fatalf("FetchWithContext() err=%v, want nil", err)
+		}
+		if calls.Load() != 2 || len(data.Items) != 1 {
+			t.Fatalf("calls=%d items=%d, want (2, 1)", calls.Load(), len(data.Items))
+		}
+	})
+
+	t.Run("404与校验失败不会无效重试", func(t *testing.T) {
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			http.Error(w, "not found", http.StatusNotFound)
+		}))
+		defer server.Close()
+
+		fetcher := newTestFetcher(server.URL)
+		fetcher.maxRetries = 3
+		if _, err := fetcher.FetchWithContext(context.Background()); err == nil {
+			t.Fatal("expected 404 error")
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("404 calls=%d, want 1", calls.Load())
+		}
+
+		calls.Store(0)
+		invalidSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			_, _ = w.Write([]byte("invalid"))
+		}))
+		defer invalidSrv.Close()
+		fetcher2 := newTestFetcher(invalidSrv.URL)
+		fetcher2.maxRetries = 3
+		if _, err := fetcher2.FetchWithContext(context.Background()); !errors.Is(err, model.ErrValidation) {
+			t.Fatalf("err=%v, want ErrValidation", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("invalid payload calls=%d, want 1", calls.Load())
+		}
+	})
+
+	t.Run("maxRetries为0时仍至少尝试一次", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(validTop1000Payload))
+		}))
+		defer server.Close()
+
+		fetcher := newTestFetcher(server.URL)
+		fetcher.maxRetries = 0
+		data, err := fetcher.FetchWithContext(context.Background())
+		if err != nil || data == nil || len(data.Items) != 1 {
+			t.Fatalf("got data=%v err=%v", data, err)
+		}
+	})
+
+	t.Run("响应体超限直接拒绝", func(t *testing.T) {
+		if _, err := readBodyWithLimit(strings.NewReader("123456"), -1, 5); !errors.Is(err, errBodyTooLarge) {
+			t.Fatalf("err=%v, want errBodyTooLarge", err)
+		}
+		if _, err := readBodyWithLimit(strings.NewReader("123"), 100, 5); !errors.Is(err, errBodyTooLarge) {
+			t.Fatalf("err=%v, want errBodyTooLarge", err)
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(maxResponseBodyBytes+1))
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+		fetcher := newTestFetcher(server.URL)
+		fetcher.maxRetries = 2
+		if _, err := fetcher.FetchWithContext(context.Background()); err == nil {
+			t.Fatal("expected oversized response error")
+		}
+	})
+
+	t.Run("PreloadData失败时保留旧数据", func(t *testing.T) {
+		old := &model.ProcessedData{
+			Time:  "2026-01-19 07:50:56",
+			Items: []model.SiteItem{{SiteName: "旧站点", SiteID: "1", ID: 1}},
+		}
+		store := &stubDataStore{saved: old, exists: true}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusBadGateway)
+		}))
+		defer server.Close()
+
+		fetcher := newTestFetcher(server.URL)
+		fetcher.PreloadData(context.Background(), store)
+		if store.saveCalls != 0 || store.saved != old {
+			t.Fatalf("失败时不应覆盖旧数据: saveCalls=%d saved=%+v", store.saveCalls, store.saved)
+		}
+		PreloadData(nil)
+		(*Fetcher)(nil).PreloadData(context.Background(), store)
+	})
+
+	t.Run("parseSiteLine边界等价非贪婪正则", func(t *testing.T) {
+		tests := []struct {
+			line     string
+			wantName string
+			wantID   string
+			wantOK   bool
+		}{
+			{"站名：测试站点 【ID：123】", "测试站点", "123", true},
+			{"prefix 站名：foo 【ID：abc 【ID：456】 suffix", "foo 【ID：abc", "456", true},
+			{"站名：foo 【ID：】", "", "", false},
+			{"站名：foo 【ID：abc】", "", "", false},
+			{"站名：foo 【ID：123", "", "", false},
+			{"没有前缀 【ID：123】", "", "", false},
+		}
+		for _, tt := range tests {
+			name, id, ok := parseSiteLine(tt.line)
+			if ok != tt.wantOK || name != tt.wantName || id != tt.wantID {
+				t.Errorf("parseSiteLine(%q) = (%q, %q, %v), want (%q, %q, %v)", tt.line, name, id, ok, tt.wantName, tt.wantID, tt.wantOK)
+			}
+		}
+	})
 }

@@ -3,6 +3,9 @@ package storage
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"top1000/internal/config"
@@ -404,4 +407,129 @@ func TestSaveLoadDataRoundTrip(t *testing.T) {
 			t.Errorf("Items[%d].SiteID = %v, want %v", i, loaded.Items[i].SiteID, original.Items[i].SiteID)
 		}
 	}
+}
+
+func TestRedisStoreExtendedAndSafety(t *testing.T) {
+	t.Run("nil与未初始化store安全返回ErrRedisNotInitialized", func(t *testing.T) {
+		ctx := context.Background()
+		var nilStore *RedisStore
+		emptyStore := &RedisStore{}
+		for _, s := range []*RedisStore{nilStore, emptyStore} {
+			if _, err := s.LoadData(ctx); !errors.Is(err, ErrRedisNotInitialized) {
+				t.Fatalf("LoadData err=%v, want ErrRedisNotInitialized", err)
+			}
+			if _, err := s.LoadDataRaw(ctx); !errors.Is(err, ErrRedisNotInitialized) {
+				t.Fatalf("LoadDataRaw err=%v, want ErrRedisNotInitialized", err)
+			}
+			if _, err := s.DataExists(ctx); !errors.Is(err, ErrRedisNotInitialized) {
+				t.Fatalf("DataExists err=%v, want ErrRedisNotInitialized", err)
+			}
+			if err := s.SaveSitesData(ctx, json.RawMessage(`{}`)); !errors.Is(err, ErrRedisNotInitialized) {
+				t.Fatalf("SaveSitesData err=%v, want ErrRedisNotInitialized", err)
+			}
+		}
+	})
+
+	t.Run("LoadDataRaw与ErrDataNotFound与IsDataTimeExpired", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		defer mr.Close()
+		store := setupTestStore(t, mr)
+		ctx := context.Background()
+
+		if _, err := store.LoadDataRaw(ctx); !errors.Is(err, ErrDataNotFound) {
+			t.Fatalf("LoadDataRaw err=%v, want ErrDataNotFound", err)
+		}
+		if _, err := store.LoadSitesData(ctx); !errors.Is(err, ErrSitesNotFound) {
+			t.Fatalf("LoadSitesData err=%v, want ErrSitesNotFound", err)
+		}
+
+		freshTime := time.Now().In(shanghaiLocation).Format(timeFormat)
+		if IsDataTimeExpired(freshTime) {
+			t.Fatalf("freshTime %q should not be expired", freshTime)
+		}
+		if !IsDataTimeExpired("2020-01-01 00:00:00") || !IsDataTimeExpired("invalid") {
+			t.Fatal("old/invalid time should be expired")
+		}
+
+		if err := store.SaveData(ctx, model.ProcessedData{
+			Time:  freshTime,
+			Items: []model.SiteItem{{SiteName: "测试", SiteID: "1", ID: 1}},
+		}); err != nil {
+			t.Fatalf("SaveData err=%v", err)
+		}
+		raw, err := store.LoadDataRaw(ctx)
+		if err != nil {
+			t.Fatalf("LoadDataRaw err=%v", err)
+		}
+		var parsed model.ProcessedData
+		if err := json.Unmarshal(raw, &parsed); err != nil || parsed.Time != freshTime {
+			t.Fatalf("LoadDataRaw payload invalid: err=%v parsed=%+v", err, parsed)
+		}
+	})
+
+	t.Run("SaveSitesData拒绝空值与null且LoadSitesData拒绝损坏数据", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		defer mr.Close()
+		store := setupTestStore(t, mr)
+		ctx := context.Background()
+
+		for _, bad := range []string{"", "   ", "null", " {bad"} {
+			if err := store.SaveSitesData(ctx, json.RawMessage(bad)); err == nil {
+				t.Errorf("SaveSitesData(%q) expected error", bad)
+			}
+		}
+		_ = mr.Set(config.DefaultSitesKey, "null")
+		if _, err := store.LoadSitesData(ctx); err == nil {
+			t.Fatal("LoadSitesData('null') expected error")
+		}
+		_ = mr.Set(config.DefaultRedisKey, "{not-json")
+		expired, err := store.IsDataExpired(ctx)
+		if err != nil || !expired {
+			t.Fatalf("IsDataExpired(corrupt) = (%v, %v), want (true, nil)", expired, err)
+		}
+		_ = mr.Set(config.DefaultRedisKey, `{"time":"bad-time","items":[]}`)
+		expired, err = store.IsDataExpired(ctx)
+		if err != nil || !expired {
+			t.Fatalf("IsDataExpired(bad-time) = (%v, %v), want (true, nil)", expired, err)
+		}
+	})
+
+	t.Run("TryLockUpdate与TryLockSitesUpdate并发互斥", func(t *testing.T) {
+		store := &RedisStore{}
+		var dataWins, sitesWins atomic.Int64
+		var wg sync.WaitGroup
+		for range 32 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if store.TryLockUpdate() {
+					dataWins.Add(1)
+				}
+				if store.TryLockSitesUpdate() {
+					sitesWins.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		if dataWins.Load() != 1 || sitesWins.Load() != 1 {
+			t.Fatalf("wins=(%d, %d), want (1, 1)", dataWins.Load(), sitesWins.Load())
+		}
+		store.SetUpdating(false)
+		store.SetSitesUpdating(false)
+	})
+
+	t.Run("并发CloseRedis无竞态", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		defer mr.Close()
+		_ = setupTestStore(t, mr)
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = CloseRedis()
+			}()
+		}
+		wg.Wait()
+	})
 }

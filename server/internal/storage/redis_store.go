@@ -1,8 +1,10 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sync/atomic"
@@ -14,18 +16,25 @@ import (
 )
 
 const (
-	dialTimeout  = 10 * time.Second
-	readTimeout  = 5 * time.Second
-	writeTimeout = 5 * time.Second
-	poolSize     = 3
-	minIdleConns = 1
+	dialTimeout     = 10 * time.Second
+	readTimeout     = 5 * time.Second
+	writeTimeout    = 5 * time.Second
+	poolTimeout     = 4 * time.Second
+	poolSize        = 10
+	minIdleConns    = 2
+	connMaxIdleTime = 5 * time.Minute
+	connMaxLifetime = 30 * time.Minute
+	maxRetries      = 2
 
 	// 时间格式常量
 	timeFormat           = "2006-01-02 15:04:05" // 数据时间字段格式
 	asiaShanghaiTimezone = "Asia/Shanghai"
 )
 
-var shanghaiLocation = time.FixedZone(asiaShanghaiTimezone, 8*60*60)
+var (
+	shanghaiLocation = time.FixedZone(asiaShanghaiTimezone, 8*60*60)
+	jsonNullLiteral  = []byte("null")
+)
 
 // RedisStore Redis 实现（DataStore + SitesStore + UpdateLock）
 // 组合多个接口，一个实现完成所有功能
@@ -39,11 +48,19 @@ type RedisStore struct {
 	isSitesUpdating atomic.Bool
 }
 
-func (r *RedisStore) readJSONBytes(ctx context.Context, key string, notFoundMsg string) ([]byte, error) {
+func (r *RedisStore) ready() bool {
+	return r != nil && r.client != nil
+}
+
+func (r *RedisStore) readJSONBytes(ctx context.Context, key string, notFoundErr error) ([]byte, error) {
+	if !r.ready() {
+		return nil, ErrRedisNotInitialized
+	}
+
 	jsonData, err := r.client.Get(ctx, key).Bytes()
 	if err != nil {
-		if err == redis.Nil {
-			return nil, fmt.Errorf("%s", notFoundMsg)
+		if errors.Is(err, redis.Nil) {
+			return nil, notFoundErr
 		}
 		return nil, fmt.Errorf("%s: %w", errRedisReadFailed, err)
 	}
@@ -51,23 +68,46 @@ func (r *RedisStore) readJSONBytes(ctx context.Context, key string, notFoundMsg 
 	return jsonData, nil
 }
 
-func (r *RedisStore) writeJSONBytes(ctx context.Context, key string, payload []byte, ttl time.Duration, failureLog string, successLog string) error {
+func (r *RedisStore) writeJSONBytes(ctx context.Context, key string, payload []byte, ttl time.Duration) error {
+	if !r.ready() {
+		return ErrRedisNotInitialized
+	}
+
 	if err := r.client.Set(ctx, key, payload, ttl).Err(); err != nil {
-		log.Printf("%s: %v", failureLog, err)
 		return fmt.Errorf("%s: %w", errRedisSaveFailed, err)
 	}
 
-	log.Printf("%s", successLog)
 	return nil
 }
 
 func (r *RedisStore) keyExists(ctx context.Context, key string) (bool, error) {
+	if !r.ready() {
+		return false, ErrRedisNotInitialized
+	}
+
 	exists, err := r.client.Exists(ctx, key).Result()
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", errCheckExistsFailed, err)
 	}
 
 	return exists > 0, nil
+}
+
+func isValidNonNullJSON(data []byte) bool {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, jsonNullLiteral) {
+		return false
+	}
+	return json.Valid(trimmed)
+}
+
+// IsDataTimeExpired 根据北京时间字符串判断 Top1000 数据是否过期（解析失败视为过期）。
+func IsDataTimeExpired(dataTime string) bool {
+	parsed, err := time.ParseInLocation(timeFormat, dataTime, shanghaiLocation)
+	if err != nil {
+		return true
+	}
+	return time.Since(parsed) > config.DefaultDataExpire
 }
 
 // NewRedisStore 创建 Redis 存储实例
@@ -78,11 +118,21 @@ func NewRedisStore(client *redis.Client) *RedisStore {
 
 // ===== DataStore 接口实现 =====
 
+// LoadDataRaw 直接读取 Redis 中 Top1000 原始 JSON 字节（避免调用方重复反序列化和序列化）。
+func (r *RedisStore) LoadDataRaw(ctx context.Context) (json.RawMessage, error) {
+	jsonData, err := r.readJSONBytes(ctx, config.DefaultRedisKey, ErrDataNotFound)
+	if err != nil {
+		return nil, err
+	}
+	if !isValidNonNullJSON(jsonData) {
+		return nil, fmt.Errorf("%s: invalid JSON payload", errJSONUnmarshalFailed)
+	}
+	return json.RawMessage(jsonData), nil
+}
+
 // LoadData 加载数据
 func (r *RedisStore) LoadData(ctx context.Context) (*model.ProcessedData, error) {
-	key := config.DefaultRedisKey
-
-	jsonData, err := r.readJSONBytes(ctx, key, errDataNotFound)
+	jsonData, err := r.readJSONBytes(ctx, config.DefaultRedisKey, ErrDataNotFound)
 	if err != nil {
 		return nil, err
 	}
@@ -108,9 +158,14 @@ func (r *RedisStore) SaveData(ctx context.Context, data model.ProcessedData) err
 		return fmt.Errorf("%s: %w", errJSONMarshalFailed, err)
 	}
 
-	key := config.DefaultRedisKey
 	// 不设置TTL，数据永久存储
-	return r.writeJSONBytes(ctx, key, jsonData, 0, "保存数据到Redis失败", "数据已保存到Redis（永久存储，过期判断基于数据time字段）")
+	if err := r.writeJSONBytes(ctx, config.DefaultRedisKey, jsonData, 0); err != nil {
+		log.Printf("保存数据到Redis失败: %v", err)
+		return err
+	}
+
+	log.Printf("数据已保存到Redis（永久存储，过期判断基于数据time字段，共 %d 条记录）", len(data.Items))
+	return nil
 }
 
 // DataExists 检查数据是否存在
@@ -118,27 +173,35 @@ func (r *RedisStore) DataExists(ctx context.Context) (bool, error) {
 	return r.keyExists(ctx, config.DefaultRedisKey)
 }
 
-// IsDataExpired 检查数据是否过期
+// IsDataExpired 检查数据是否过期（仅解析顶层 time 字段，避免分配全部 SiteItem）。
 func (r *RedisStore) IsDataExpired(ctx context.Context) (bool, error) {
-	// 读取数据
-	data, err := r.LoadData(ctx)
+	jsonData, err := r.readJSONBytes(ctx, config.DefaultRedisKey, ErrDataNotFound)
 	if err != nil {
+		if !errors.Is(err, ErrDataNotFound) {
+			log.Printf("检查数据过期时读取失败: %v", err)
+		}
 		return true, nil // 数据不存在或读取失败，认为过期
 	}
 
+	var meta struct {
+		Time string `json:"time"`
+	}
+	if err := json.Unmarshal(jsonData, &meta); err != nil {
+		log.Printf("解析数据时间字段失败: %v", err)
+		return true, nil
+	}
+
 	// API 返回的是北京时间，直接按 Asia/Shanghai 解析更明确。
-	dataTime, err := time.ParseInLocation(timeFormat, data.Time, shanghaiLocation)
+	dataTime, err := time.ParseInLocation(timeFormat, meta.Time, shanghaiLocation)
 	if err != nil {
 		log.Printf("解析数据时间失败: %v", err)
 		return true, nil // 解析失败，认为过期，强制更新
 	}
 
-	// 计算时间差并判断
 	age := time.Since(dataTime)
 	isExpired := age > config.DefaultDataExpire
 
-	// 统一日志输出
-	logDataStatus(data.Time, age.Round(time.Minute), isExpired, config.DefaultDataExpire)
+	logDataStatus(meta.Time, age.Round(time.Minute), isExpired, config.DefaultDataExpire)
 	return isExpired, nil
 }
 
@@ -146,14 +209,12 @@ func (r *RedisStore) IsDataExpired(ctx context.Context) (bool, error) {
 
 // LoadSitesData 加载站点数据
 func (r *RedisStore) LoadSitesData(ctx context.Context) (json.RawMessage, error) {
-	key := config.DefaultSitesKey
-
-	jsonData, err := r.readJSONBytes(ctx, key, errSitesNotFound)
+	jsonData, err := r.readJSONBytes(ctx, config.DefaultSitesKey, ErrSitesNotFound)
 	if err != nil {
 		return nil, err
 	}
 
-	if !json.Valid(jsonData) {
+	if !isValidNonNullJSON(jsonData) {
 		return nil, fmt.Errorf("%s: invalid JSON payload", errJSONUnmarshalFailed)
 	}
 
@@ -163,14 +224,18 @@ func (r *RedisStore) LoadSitesData(ctx context.Context) (json.RawMessage, error)
 
 // SaveSitesData 保存站点数据
 func (r *RedisStore) SaveSitesData(ctx context.Context, data json.RawMessage) error {
-	if !json.Valid(data) {
-		return fmt.Errorf("%s: %w", errJSONUnmarshalFailed, fmt.Errorf("invalid JSON payload"))
+	if !isValidNonNullJSON(data) {
+		return fmt.Errorf("%s: invalid JSON payload", errJSONUnmarshalFailed)
 	}
 
-	key := config.DefaultSitesKey
-	// 设置24小时TTL
 	ttl := config.DefaultSitesExpire
-	return r.writeJSONBytes(ctx, key, []byte(data), ttl, "保存站点数据到Redis失败", fmt.Sprintf("站点数据已保存到Redis（TTL: %v）", ttl))
+	if err := r.writeJSONBytes(ctx, config.DefaultSitesKey, []byte(data), ttl); err != nil {
+		log.Printf("保存站点数据到Redis失败: %v", err)
+		return err
+	}
+
+	log.Printf("站点数据已保存到Redis（TTL: %v）", ttl)
+	return nil
 }
 
 // SitesDataExists 检查站点数据是否存在
@@ -190,6 +255,11 @@ func (r *RedisStore) SetUpdating(updating bool) {
 	r.isUpdating.Store(updating)
 }
 
+// TryLockUpdate 以原子 CAS 方式尝试获取 Top1000 更新锁，避免检查与设置之间的竞态。
+func (r *RedisStore) TryLockUpdate() bool {
+	return r.isUpdating.CompareAndSwap(false, true)
+}
+
 // IsSitesUpdating 检查是否正在更新站点数据
 func (r *RedisStore) IsSitesUpdating() bool {
 	return r.isSitesUpdating.Load()
@@ -198,6 +268,11 @@ func (r *RedisStore) IsSitesUpdating() bool {
 // SetSitesUpdating 设置站点数据更新标记
 func (r *RedisStore) SetSitesUpdating(updating bool) {
 	r.isSitesUpdating.Store(updating)
+}
+
+// TryLockSitesUpdate 以原子 CAS 方式尝试获取站点更新锁，避免检查与设置之间的竞态。
+func (r *RedisStore) TryLockSitesUpdate() bool {
+	return r.isSitesUpdating.CompareAndSwap(false, true)
 }
 
 // ===== 辅助函数 =====
